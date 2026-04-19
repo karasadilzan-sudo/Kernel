@@ -1,0 +1,136 @@
+import asyncio
+import logging
+import re
+from datetime import datetime
+import google.generativeai as genai
+from aiogram import Bot, Dispatcher, types, F
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.memory import MemoryStorage
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+# --- КОНФИГУРАЦИЯ ---
+TELEGRAM_TOKEN = "8787859360:AAHszk5L6ipNsKuM61dmsNdBUXEJelAFynk"
+GEMINI_KEY = "AIzaSyB1nIwVopqcT7logFdvirGL9GJofKu8MO4"
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(token=TELEGRAM_TOKEN)
+dp = Dispatcher(storage=MemoryStorage())
+scheduler = AsyncIOScheduler()
+
+# Инициализация ИИ (для генерации плана по списку задач)
+genai.configure(api_key=GEMINI_KEY)
+try:
+    available_models = [m.name for m in genai.list_models() if 'generateContent' in m.supported_generation_methods]
+    model_name = available_models[0] if available_models else 'gemini-1.5-flash'
+    model = genai.GenerativeModel(model_name)
+    print(f"--- Kernel System Online. Mode: Strict Task Manager ---")
+except Exception as e:
+    print(f"--- Ошибка ИИ: {e} ---")
+    model = None
+
+class KernelStates(StatesGroup):
+    waiting_for_sleep = State()
+    waiting_for_tasks = State()
+
+async def send_reminder(chat_id: int, task_name: str):
+    try:
+        await bot.send_message(chat_id, f"⏰ **Kernel Reminder**\nПора начинать: {task_name}")
+    except Exception as e:
+        logging.error(f"Ошибка уведомления: {e}")
+
+# --- ОБРАБОТЧИКИ ---
+
+@dp.message(CommandStart())
+async def cmd_start(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        f"Kernel v5.1 активен.\n\n"
+        "**Как пользоваться:**\n"
+        "1. Отправь время и задачу для одиночного напоминания.\n"
+        "   _Пример: 19:00 Математика_\n"
+        "2. Используй /plan для создания расписания на вечер.\n"
+        "3. Используй /clear для сброса всех задач."
+    )
+
+@dp.message(Command("plan"))
+async def cmd_plan(message: types.Message, state: FSMContext):
+    await message.answer("Во сколько ложишься спать сегодня? (напр. 23:00)")
+    await state.set_state(KernelStates.waiting_for_sleep)
+
+@dp.message(Command("clear"))
+async def cmd_clear(message: types.Message):
+    scheduler.remove_all_jobs()
+    await message.answer("🧹 Все активные напоминания удалены.")
+
+# Логика автоматического составления плана (через ИИ)
+@dp.message(KernelStates.waiting_for_sleep)
+async def process_sleep(message: types.Message, state: FSMContext):
+    await state.update_data(sleep_time=message.text)
+    await message.answer("Кидай список дел через запятую.")
+    await state.set_state(KernelStates.waiting_for_tasks)
+
+@dp.message(KernelStates.waiting_for_tasks)
+async def handle_ai_plan(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    sleep_time = data.get('sleep_time', '23:00')
+    now_dt = datetime.now()
+    
+    status_msg = await message.answer("🦾 Генерация плана...")
+    prompt = f"Сейчас: {now_dt.strftime('%H:%M')}. Сон: {sleep_time}. Задачи: {message.text}. Составь краткий план HH:MM в начале строк."
+
+    try:
+        response = model.generate_content(prompt)
+        lines = response.text.split('\n')
+        count = 0
+        for line in lines:
+            match = re.search(r'(\d{2}:\d{2})', line)
+            if match:
+                time_str, task_desc = match.group(1), re.sub(r'[\*\d{2}:\d{2}—\-]+', '', line).strip()
+                task_time = datetime.strptime(time_str, "%H:%M").time()
+                run_time = datetime.combine(now_dt.date(), task_time)
+                if run_time > now_dt:
+                    scheduler.add_job(send_reminder, 'date', run_date=run_time, args=[message.chat.id, task_desc or "Дело"], id=f"{message.chat.id}_{time_str}")
+                    count += 1
+        await status_msg.edit_text(f"🎯 **План готов:**\n\n{response.text}\n\n✅ Уведомлений: {count}")
+        await state.clear()
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Ошибка ИИ: {e}")
+
+# Логика ручного ввода (поиск времени в обычном сообщении)
+@dp.message(F.text)
+async def handle_manual_task(message: types.Message):
+    # Ищем время в формате HH:MM
+    match = re.search(r'(\d{2}:\d{2})', message.text)
+    if match:
+        time_str = match.group(1)
+        # Описание задачи — это всё, что кроме времени
+        task_desc = message.text.replace(time_str, "").strip(" -:—")
+        
+        try:
+            now = datetime.now()
+            task_time = datetime.strptime(time_str, "%H:%M").time()
+            run_time = datetime.combine(now.date(), task_time)
+            
+            if run_time > now:
+                scheduler.add_job(send_reminder, 'date', run_date=run_time, args=[message.chat.id, task_desc or "Напоминание"], id=f"{message.chat.id}_{time_str}_{now.microsecond}")
+                await message.answer(f"✅ Записал: {time_str} — {task_desc or 'Без названия'}")
+            else:
+                await message.answer("❌ Это время уже в прошлом.")
+        except:
+            await message.answer("❌ Ошибка в формате времени.")
+    # Если времени нет — просто игнорируем или пишем подсказку
+
+# --- ЗАПУСК ---
+async def main():
+    if not scheduler.running:
+        scheduler.start()
+    
+    while True:
+        try:
+            print(f"--- Kernel Active [{datetime.now().strftime('%H:%M:%S')}] ---")
+            await dp.start_polling(bot, skip_updates=True)
+        except Exception as e:
+            print(f"Connection lost: {e}. Retry in 5s...")
+            await asyncio.sleep(5)
